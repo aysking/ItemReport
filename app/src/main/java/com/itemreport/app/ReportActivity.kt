@@ -1,5 +1,6 @@
 package com.itemreport.app
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -10,6 +11,7 @@ import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
+import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -150,12 +152,9 @@ class ReportActivity : AppCompatActivity() {
     }
 
     private fun deletePhotos(item: Item) {
-        val paths = listOf(item.photoOrig, item.photoFinal)
-        for (p in paths) {
-            if (p != null) {
-                File(p).delete()
-                Photos.thumbFor(p).delete()
-            }
+        for (p in item.photos) {
+            Photos.delete(p.orig)
+            Photos.delete(p.shown)
         }
     }
 
@@ -166,19 +165,44 @@ class ReportActivity : AppCompatActivity() {
             Toast.makeText(this, "Add at least one item first", Toast.LENGTH_SHORT).show()
             return
         }
-        val options = arrayOf<CharSequence>(
-            "PDF – compact (about 3 items per page)",
-            "PDF – large photos (1 item per page)",
-            "Excel \u2013 pictures in cells (Excel 365 / 2021+)",
-            "Excel \u2013 floating pictures (any spreadsheet app)"
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_export, null)
+        val formats = view.findViewById<RadioGroup>(R.id.formatGroup)
+        val multi = view.findViewById<RadioGroup>(R.id.multiGroup)
+        val kinds = mapOf(
+            R.id.formatPdfCompact to Exporter.PDF_COMPACT,
+            R.id.formatPdfLarge to Exporter.PDF_LARGE,
+            R.id.formatXlsx to Exporter.XLSX,
+            R.id.formatXlsxFloat to Exporter.XLSX_FLOAT
         )
+        val prefs = getSharedPreferences("prefs", Context.MODE_PRIVATE)
+        val lastKind = prefs.getInt("export_kind", Exporter.PDF_COMPACT)
+        formats.check(
+            kinds.entries.firstOrNull { it.value == lastKind }?.key ?: R.id.formatPdfCompact
+        )
+        multi.check(
+            if (prefs.getBoolean("export_repeat", true)) R.id.multiRepeat else R.id.multiGrouped
+        )
+        // The second choice only matters when some item has more than one photo.
+        view.findViewById<View>(R.id.multiSection).visibility =
+            if (items.any { it.photos.size > 1 }) View.VISIBLE else View.GONE
+
         MaterialAlertDialogBuilder(this)
             .setTitle("Export report")
-            .setItems(options) { _, which -> startExport(which) }
+            .setView(view)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Export") { _, _ ->
+                val kind = kinds[formats.checkedRadioButtonId] ?: Exporter.PDF_COMPACT
+                val repeat = multi.checkedRadioButtonId == R.id.multiRepeat
+                prefs.edit()
+                    .putInt("export_kind", kind)
+                    .putBoolean("export_repeat", repeat)
+                    .apply()
+                startExport(kind, repeat)
+            }
             .show()
     }
 
-    private fun startExport(kind: Int) {
+    private fun startExport(kind: Int, repeat: Boolean) {
         val r = report ?: return
         val snapshot = items
         val progress: AlertDialog = MaterialAlertDialogBuilder(this)
@@ -190,7 +214,7 @@ class ReportActivity : AppCompatActivity() {
             var file: File? = null
             var error: String? = null
             try {
-                file = Exporter.export(applicationContext, r, snapshot, kind)
+                file = Exporter.export(applicationContext, r, snapshot, kind, repeat)
             } catch (t: Throwable) {
                 error = t.message ?: t.javaClass.simpleName
             }
@@ -271,12 +295,13 @@ class ReportActivity : AppCompatActivity() {
             holder.title.text = item.name
             val parts = ArrayList<String>()
             if (item.quantity.isNotBlank()) parts.add("Qty " + item.quantity)
+            if (item.photos.size > 1) parts.add(item.photos.size.toString() + " photos")
             if (item.condition.isNotBlank()) parts.add(item.condition)
             val location = Exporter.locationText(item)
             if (location.isNotEmpty()) parts.add(location)
             holder.subtitle.text = parts.joinToString("  •  ")
 
-            val photo = item.photoFinal
+            val photo = item.photos.firstOrNull()?.shown
             val thumb = if (photo != null) Photos.thumbFor(photo) else null
             if (thumb != null && thumb.isFile) {
                 holder.thumb.setImageBitmap(BitmapFactory.decodeFile(thumb.absolutePath))

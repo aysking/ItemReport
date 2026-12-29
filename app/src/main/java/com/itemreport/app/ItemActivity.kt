@@ -5,19 +5,26 @@ import android.app.TimePickerDialog
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
+import android.view.ViewGroup
+import android.view.LayoutInflater
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.content.ContextCompat
 import androidx.core.widget.doAfterTextChanged
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
@@ -34,8 +41,10 @@ class ItemActivity : AppCompatActivity() {
         const val EXTRA_REPORT = "report_id"
         const val EXTRA_ITEM = "item_id"
         private const val PREFS = "prefs"
-        private const val STATE_PHOTO = "photo_orig"
-        private const val STATE_PHOTO_AT = "photo_at"
+        private const val STATE_PHOTOS = "photo_paths"
+        private const val STATE_TIMES = "photo_times"
+        private const val STATE_SELECTED = "photo_selected"
+        private const val STATE_PENDING = "pending_captures"
         private const val STATE_CONDITION_AT = "condition_at"
         private const val STATE_CAPTURE = "capture_path"
         private const val STATE_CREATED = "created_files"
@@ -45,21 +54,33 @@ class ItemActivity : AppCompatActivity() {
     private var reportId = 0L
     private var editing: Item? = null
 
-    private var photoOrig: String? = null
-    private var photoAt = 0L
+    /** Pictures of this item, in order. The first one is the main photo. */
+    private val photos = ArrayList<Photo>()
+    private var selected = 0
+
+    /** Camera files that are still being processed. */
+    private val pendingCaptures = ArrayList<String>()
+    private var importsRunning = 0
+    private val stripAdapter = StripAdapter()
     private var conditionAt = 0L
     private var capturePath: String? = null
     private var createdFiles = ArrayList<String>()
     private var saved = false
-    private var busy = false
+    private var saving = false
 
     private val io = Executors.newSingleThreadExecutor()
+    private val previewIo = Executors.newSingleThreadExecutor()
 
     private lateinit var uidLabel: TextView
     private lateinit var photoView: ImageView
     private lateinit var photoHint: TextView
     private lateinit var stampPreview: TextView
     private lateinit var stampSwitch: MaterialSwitch
+    private lateinit var burstSwitch: MaterialSwitch
+    private lateinit var photoTools: View
+    private lateinit var photoCount: TextView
+    private lateinit var btnMainPhoto: MaterialButton
+    private lateinit var photoStrip: RecyclerView
     private lateinit var nameLayout: TextInputLayout
     private lateinit var nameEt: EditText
     private lateinit var descriptionEt: EditText
@@ -89,7 +110,8 @@ class ItemActivity : AppCompatActivity() {
             if (path != null) {
                 val file = File(path)
                 if (ok && file.length() > 0) {
-                    importPhoto(file, false)
+                    importCapture(file)
+                    if (burstSwitch.isChecked) launchCamera()
                 } else {
                     file.delete()
                 }
@@ -97,8 +119,8 @@ class ItemActivity : AppCompatActivity() {
         }
 
     private val pickImage =
-        registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            if (uri != null) copyAndImport(uri)
+        registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+            for (uri in uris) importFromGallery(uri)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -121,6 +143,14 @@ class ItemActivity : AppCompatActivity() {
         photoHint = findViewById(R.id.photoHint)
         stampPreview = findViewById(R.id.stampPreview)
         stampSwitch = findViewById(R.id.stampSwitch)
+        burstSwitch = findViewById(R.id.burstSwitch)
+        photoTools = findViewById(R.id.photoTools)
+        photoCount = findViewById(R.id.photoCount)
+        btnMainPhoto = findViewById(R.id.btnMainPhoto)
+        photoStrip = findViewById(R.id.photoStrip)
+        photoStrip.layoutManager =
+            LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+        photoStrip.adapter = stripAdapter
         nameLayout = findViewById(R.id.nameLayout)
         nameEt = findViewById(R.id.name)
         descriptionEt = findViewById(R.id.description)
@@ -159,10 +189,11 @@ class ItemActivity : AppCompatActivity() {
         }
 
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        burstSwitch.isChecked = prefs.getBoolean("burst", false)
+        val unfinished = ArrayList<String>()
         if (savedInstanceState == null) {
             if (existing != null) {
-                photoOrig = existing.photoOrig
-                photoAt = existing.photoAt
+                for (p in existing.photos) photos.add(p.copy())
                 conditionAt = existing.conditionAt
                 stampSwitch.isChecked = existing.stamped
                 nameEt.setText(existing.name)
@@ -188,8 +219,16 @@ class ItemActivity : AppCompatActivity() {
                 conditionEt.setText("Good", false)
             }
         } else {
-            photoOrig = savedInstanceState.getString(STATE_PHOTO)
-            photoAt = savedInstanceState.getLong(STATE_PHOTO_AT)
+            val paths = savedInstanceState.getStringArrayList(STATE_PHOTOS) ?: ArrayList()
+            val times = savedInstanceState.getLongArray(STATE_TIMES) ?: LongArray(0)
+            for ((i, path) in paths.withIndex()) {
+                val old = existing?.photos?.firstOrNull { it.orig == path }
+                photos.add(Photo(path, old?.shown ?: "", times.getOrElse(i) { 0L }))
+            }
+            selected = savedInstanceState.getInt(STATE_SELECTED)
+            unfinished.addAll(
+                savedInstanceState.getStringArrayList(STATE_PENDING) ?: ArrayList()
+            )
             conditionAt = savedInstanceState.getLong(STATE_CONDITION_AT)
             capturePath = savedInstanceState.getString(STATE_CAPTURE)
             createdFiles = savedInstanceState.getStringArrayList(STATE_CREATED) ?: ArrayList()
@@ -197,7 +236,7 @@ class ItemActivity : AppCompatActivity() {
 
         findViewById<View>(R.id.btnCamera).setOnClickListener { launchCamera() }
         findViewById<View>(R.id.btnGallery).setOnClickListener {
-            if (!busy) {
+            if (!saving) {
                 try {
                     pickImage.launch("image/*")
                 } catch (e: ActivityNotFoundException) {
@@ -205,6 +244,14 @@ class ItemActivity : AppCompatActivity() {
                 }
             }
         }
+        btnMainPhoto.setOnClickListener { makeFirst() }
+        findViewById<View>(R.id.btnRemovePhoto).setOnClickListener { removeSelected() }
+        burstSwitch.setOnCheckedChangeListener { _, on ->
+            prefs.edit().putBoolean("burst", on).apply()
+        }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = leave()
+        })
         stampSwitch.setOnCheckedChangeListener { _, _ -> refreshStampPreview() }
         btnDate.setOnClickListener { pickDate() }
         btnTime.setOnClickListener { pickTime() }
@@ -213,12 +260,16 @@ class ItemActivity : AppCompatActivity() {
 
         refreshConditionButtons()
         refreshPhoto()
+        // Photos that were still being processed when Android closed the app.
+        for (path in unfinished) importCapture(File(path))
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString(STATE_PHOTO, photoOrig)
-        outState.putLong(STATE_PHOTO_AT, photoAt)
+        outState.putStringArrayList(STATE_PHOTOS, ArrayList(photos.map { it.orig }))
+        outState.putLongArray(STATE_TIMES, photos.map { it.takenAt }.toLongArray())
+        outState.putInt(STATE_SELECTED, selected)
+        outState.putStringArrayList(STATE_PENDING, ArrayList(pendingCaptures))
         outState.putLong(STATE_CONDITION_AT, conditionAt)
         outState.putString(STATE_CAPTURE, capturePath)
         outState.putStringArrayList(STATE_CREATED, createdFiles)
@@ -230,15 +281,31 @@ class ItemActivity : AppCompatActivity() {
             // Left without saving: remove photos taken during this visit.
             val leftovers = ArrayList(createdFiles)
             io.execute {
-                for (p in leftovers) File(p).delete()
+                for (p in leftovers) Photos.delete(p)
             }
         }
-        io.shutdown()
+        if (isFinishing) io.shutdown() else io.shutdownNow()
+        previewIo.shutdownNow()
     }
 
     override fun onSupportNavigateUp(): Boolean {
-        finish()
+        leave()
         return true
+    }
+
+    /** Closes the screen, asking first if new photos would be lost. */
+    private fun leave() {
+        if (saving) return
+        if (createdFiles.isEmpty() && importsRunning == 0) {
+            finish()
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Leave without saving?")
+            .setMessage("The photos you just added will be lost.")
+            .setNegativeButton("Stay", null)
+            .setPositiveButton("Leave") { _, _ -> finish() }
+            .show()
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -257,7 +324,7 @@ class ItemActivity : AppCompatActivity() {
     // ---------- photo ----------
 
     private fun launchCamera() {
-        if (busy) return
+        if (saving) return
         val file = File(Photos.captureDir(this), "cap_" + System.currentTimeMillis() + ".jpg")
         capturePath = file.absolutePath
         val uri = FileProvider.getUriForFile(this, packageName + ".fileprovider", file)
@@ -269,76 +336,106 @@ class ItemActivity : AppCompatActivity() {
         }
     }
 
-    private fun copyAndImport(uri: Uri) {
-        setBusy(true)
-        val temp = File(Photos.captureDir(this), "pick_" + System.currentTimeMillis() + ".jpg")
-        io.execute {
-            var ok = false
-            try {
-                val input = contentResolver.openInputStream(uri)
-                if (input != null) {
-                    input.use { ins ->
-                        FileOutputStream(temp).use { os -> ins.copyTo(os, 1 shl 16) }
-                    }
-                    ok = true
-                }
-            } catch (e: Exception) {
-                ok = false
-            }
-            val copied = ok
-            runOnUiThread {
-                setBusy(false)
-                if (copied) {
-                    importPhoto(temp, true)
-                } else {
-                    temp.delete()
-                    toast("Could not open that picture")
-                }
+    private fun importCapture(file: File) {
+        pendingCaptures.add(file.absolutePath)
+        importInBackground(file, false) { true }
+    }
+
+    private fun importFromGallery(uri: Uri) {
+        val temp = File(Photos.captureDir(this), "pick_" + System.nanoTime() + ".jpg")
+        importInBackground(temp, true) {
+            val input = contentResolver.openInputStream(uri)
+            if (input == null) {
+                false
+            } else {
+                input.use { ins -> FileOutputStream(temp).use { os -> ins.copyTo(os, 1 shl 16) } }
+                true
             }
         }
     }
 
-    private fun importPhoto(source: File, useExifTime: Boolean) {
-        setBusy(true)
-        photoHint.text = "Processing photo…"
-        photoHint.visibility = View.VISIBLE
+    /** Runs [prepare] to fill [source], then adds the picture to this item. */
+    private fun importInBackground(source: File, useExifTime: Boolean, prepare: () -> Boolean) {
+        importsRunning++
+        refreshSaveButton()
         val appContext = applicationContext
         io.execute {
             var imported: Photos.Imported? = null
             var error: String? = null
             try {
-                imported = Photos.importImage(appContext, source, useExifTime)
+                if (prepare()) {
+                    imported = Photos.importImage(appContext, source, useExifTime)
+                } else {
+                    error = "Could not open that picture"
+                }
             } catch (t: Throwable) {
                 error = t.message ?: "Could not read the photo"
             }
             val result = imported
             val problem = error
             runOnUiThread {
-                setBusy(false)
-                if (result != null) {
-                    val path = result.file.absolutePath
-                    createdFiles.add(path)
-                    photoOrig = path
-                    photoAt = result.takenAt
+                if (isDestroyed) {
+                    // The screen is gone. If Android will restore it, it processes the source again.
+                    if (result != null) Photos.delete(result.file.absolutePath)
+                    if (isFinishing) source.delete()
                 } else {
-                    toast(problem ?: "Could not read the photo")
+                    source.delete()
+                    pendingCaptures.remove(source.absolutePath)
+                    importsRunning--
+                    if (result != null) {
+                        val path = result.file.absolutePath
+                        createdFiles.add(path)
+                        photos.add(Photo(path, "", result.takenAt))
+                        selected = photos.size - 1
+                    } else {
+                        toast(problem ?: "Could not read the photo")
+                    }
+                    refreshSaveButton()
+                    refreshPhoto()
                 }
-                refreshPhoto()
             }
         }
     }
 
+    private fun makeFirst() {
+        if (saving || selected !in 1 until photos.size) return
+        photos.add(0, photos.removeAt(selected))
+        selected = 0
+        refreshPhoto()
+    }
+
+    private fun removeSelected() {
+        if (saving || selected !in photos.indices) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Remove photo " + (selected + 1) + "?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Remove") { _, _ ->
+                // The file itself is deleted when the item is saved.
+                if (selected in photos.indices) photos.removeAt(selected)
+                refreshPhoto()
+            }
+            .show()
+    }
+
     private fun refreshPhoto() {
-        val path = photoOrig
+        selected = selected.coerceIn(0, maxOf(0, photos.size - 1))
+        val tools = if (photos.isEmpty()) View.GONE else View.VISIBLE
+        photoTools.visibility = tools
+        photoStrip.visibility = if (photos.size > 1) View.VISIBLE else View.GONE
+        photoCount.text = "Photo " + (selected + 1) + " of " + photos.size
+        btnMainPhoto.visibility = if (selected > 0) View.VISIBLE else View.GONE
+        stripAdapter.notifyDataSetChanged()
+        if (photos.isNotEmpty()) photoStrip.scrollToPosition(selected)
+        refreshStampPreview()
+
+        val path = photos.getOrNull(selected)?.orig
         if (path == null) {
             photoView.setImageDrawable(null)
             photoHint.text = "No photo yet"
             photoHint.visibility = View.VISIBLE
-            refreshStampPreview()
             return
         }
-        refreshStampPreview()
-        io.execute {
+        previewIo.execute {
             var bmp: Bitmap? = null
             try {
                 bmp = Photos.loadScaled(File(path), 1400)
@@ -347,7 +444,7 @@ class ItemActivity : AppCompatActivity() {
             }
             val preview = bmp
             runOnUiThread {
-                if (path == photoOrig) {
+                if (!isDestroyed && path == photos.getOrNull(selected)?.orig) {
                     if (preview != null) {
                         photoView.setImageBitmap(preview)
                         photoHint.visibility = View.GONE
@@ -362,7 +459,7 @@ class ItemActivity : AppCompatActivity() {
     }
 
     private fun refreshQr() {
-        val captured = Qr.captureTime(photoOrig != null, photoAt, conditionAt)
+        val captured = Qr.captureTime(photos.isNotEmpty(), photos.firstOrNull()?.takenAt ?: 0L, conditionAt)
         val text = Qr.text(uidText, nameEt.text.toString().trim(), captured)
         val matrix = Qr.matrix(text)
         if (matrix != null) {
@@ -375,8 +472,9 @@ class ItemActivity : AppCompatActivity() {
 
     private fun refreshStampPreview() {
         refreshQr()
-        if (photoOrig != null && stampSwitch.isChecked) {
-            stampPreview.text = Exporter.formatTime(photoAt)
+        val current = photos.getOrNull(selected)
+        if (current != null && stampSwitch.isChecked) {
+            stampPreview.text = Exporter.formatTime(current.takenAt)
             stampPreview.visibility = View.VISIBLE
         } else {
             stampPreview.visibility = View.GONE
@@ -435,7 +533,7 @@ class ItemActivity : AppCompatActivity() {
     // ---------- save and delete ----------
 
     private fun save() {
-        if (busy) return
+        if (saving || importsRunning > 0) return
         val name = nameEt.text.toString().trim()
         if (name.isEmpty()) {
             nameLayout.error = "Enter the item name"
@@ -446,7 +544,7 @@ class ItemActivity : AppCompatActivity() {
 
         val existing = editing
         val stampOn = stampSwitch.isChecked
-        val origPath = photoOrig
+        val chosen = photos.map { it.copy() }
 
         val item = Item()
         if (existing != null) {
@@ -454,9 +552,7 @@ class ItemActivity : AppCompatActivity() {
             item.uid = existing.uid
         }
         item.reportId = reportId
-        item.photoOrig = origPath
-        item.photoAt = photoAt
-        item.stamped = stampOn && origPath != null
+        item.stamped = stampOn && chosen.isNotEmpty()
         item.name = name
         item.description = descriptionEt.text.toString().trim()
         item.area = areaEt.text.toString().trim()
@@ -479,60 +575,59 @@ class ItemActivity : AppCompatActivity() {
             .putString("weight_unit", item.weightUnit)
             .apply()
 
-        setBusy(true)
-        btnSave.text = "Saving…"
-        val stampText = Exporter.formatTime(photoAt)
+        saving = true
+        refreshSaveButton()
         val created = ArrayList(createdFiles)
 
         io.execute {
             var error: String? = null
+            val written = ArrayList<String>()
             try {
-                var finalPath: String? = null
-                if (origPath != null) {
+                for ((index, p) in chosen.withIndex()) {
+                    if (chosen.size > 1) {
+                        val step = "Saving photo " + (index + 1) + " of " + chosen.size + "\u2026"
+                        runOnUiThread { btnSave.text = step }
+                    }
                     if (stampOn) {
-                        val oldFinal = existing?.photoFinal
+                        // Keep a stamped copy made earlier; otherwise make one now.
                         val reusable = existing != null && existing.stamped &&
-                            existing.photoOrig == origPath && existing.photoAt == item.photoAt &&
-                            oldFinal != null && File(oldFinal).isFile
-                        if (reusable) {
-                            finalPath = oldFinal
-                        } else {
-                            val stamped = File(
-                                origPath.removeSuffix(".jpg") + "_s" +
-                                    System.currentTimeMillis() + ".jpg"
-                            )
-                            Photos.stamp(File(origPath), stamped, stampText)
-                            finalPath = stamped.absolutePath
+                            p.shown.isNotEmpty() && File(p.shown).isFile
+                        if (!reusable) {
+                            val stamped = p.orig.removeSuffix(".jpg") + "_s" +
+                                System.currentTimeMillis() + ".jpg"
+                            written.add(stamped)
+                            Photos.stamp(File(p.orig), File(stamped), Exporter.formatTime(p.takenAt))
+                            p.shown = stamped
                         }
                     } else {
-                        finalPath = origPath
+                        p.shown = p.orig
                     }
+                    val thumb = Photos.thumbFor(p.shown)
+                    if (!thumb.isFile) Photos.makeThumb(File(p.shown), thumb)
                 }
-                val finalFile = finalPath
-                if (finalFile != null) {
-                    Photos.makeThumb(File(finalFile), Photos.thumbFor(finalFile))
-                }
-                item.photoFinal = finalFile
+                item.photos = chosen
 
                 if (existing == null) db.insertItem(item) else db.updateItem(item)
 
                 // Remove photo files this item no longer uses.
-                val stale = ArrayList<String>()
-                if (existing != null) {
-                    val a = existing.photoOrig
-                    val b = existing.photoFinal
-                    if (a != null) stale.add(a)
-                    if (b != null) stale.add(b)
+                val used = HashSet<String>()
+                for (p in chosen) {
+                    used.add(p.orig)
+                    used.add(p.shown)
                 }
-                stale.addAll(created)
-                for (p in stale) {
-                    if (p != item.photoOrig && p != item.photoFinal) {
-                        File(p).delete()
-                        Photos.thumbFor(p).delete()
+                val stale = HashSet<String>(created)
+                if (existing != null) {
+                    for (p in existing.photos) {
+                        stale.add(p.orig)
+                        stale.add(p.shown)
                     }
+                }
+                for (path in stale) {
+                    if (path !in used) Photos.delete(path)
                 }
             } catch (t: Throwable) {
                 error = t.message ?: t.javaClass.simpleName
+                for (path in written) Photos.delete(path)
             }
             val problem = error
             runOnUiThread {
@@ -540,8 +635,8 @@ class ItemActivity : AppCompatActivity() {
                     saved = true
                     finish()
                 } else {
-                    setBusy(false)
-                    btnSave.text = "Save item"
+                    saving = false
+                    refreshSaveButton()
                     toast("Could not save: $problem")
                 }
             }
@@ -552,26 +647,62 @@ class ItemActivity : AppCompatActivity() {
         val existing = editing ?: return
         MaterialAlertDialogBuilder(this)
             .setTitle("Delete " + existing.uid + "?")
-            .setMessage("This item and its photo will be removed. Its ID will not be reused.")
+            .setMessage("This item and all its photos will be removed. Its ID will not be reused.")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Delete") { _, _ ->
                 db.deleteItem(existing.id)
-                val paths = listOf(existing.photoOrig, existing.photoFinal)
-                for (p in paths) {
-                    if (p != null) {
-                        File(p).delete()
-                        Photos.thumbFor(p).delete()
-                    }
+                for (p in existing.photos) {
+                    Photos.delete(p.orig)
+                    Photos.delete(p.shown)
                 }
                 finish()
             }
             .show()
     }
 
-    private fun setBusy(value: Boolean) {
-        busy = value
-        btnSave.isEnabled = !value
+    private fun refreshSaveButton() {
+        btnSave.isEnabled = !saving && importsRunning == 0
+        btnSave.text = when {
+            saving -> "Saving\u2026"
+            importsRunning > 0 -> "Processing $importsRunning photo" +
+                (if (importsRunning == 1) "" else "s") + "\u2026"
+            else -> "Save item"
+        }
     }
+
+    private inner class StripAdapter : RecyclerView.Adapter<StripHolder>() {
+        override fun getItemCount(): Int = photos.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): StripHolder {
+            val v = LayoutInflater.from(parent.context).inflate(R.layout.row_photo, parent, false)
+            return StripHolder(v as ImageView)
+        }
+
+        override fun onBindViewHolder(holder: StripHolder, position: Int) {
+            val p = photos[position]
+            var thumb = Photos.thumbFor(p.orig)
+            if (!thumb.isFile && p.shown.isNotEmpty()) thumb = Photos.thumbFor(p.shown)
+            holder.image.setImageBitmap(
+                if (thumb.isFile) BitmapFactory.decodeFile(thumb.absolutePath) else null
+            )
+            holder.image.contentDescription = "Photo " + (position + 1)
+            holder.image.setBackgroundColor(
+                ContextCompat.getColor(
+                    this@ItemActivity,
+                    if (position == selected) R.color.brand else R.color.photo_bg
+                )
+            )
+            holder.image.setOnClickListener {
+                val at = holder.bindingAdapterPosition
+                if (at != RecyclerView.NO_POSITION) {
+                    selected = at
+                    refreshPhoto()
+                }
+            }
+        }
+    }
+
+    private class StripHolder(val image: ImageView) : RecyclerView.ViewHolder(image)
 
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()

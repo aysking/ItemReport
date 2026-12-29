@@ -7,7 +7,7 @@ Android app for recording items with photos and exporting the list as a PDF or E
 | Field | Notes |
 | --- | --- |
 | Unique ID | Generated in sequence per report (0001, 0002, ...). Each report can have its own prefix, e.g. `WH-0001`. |
-| Photo | Camera or gallery. Optional date and time printed on the photo. |
+| Photos | One or many per item, from the camera or gallery. Optional date and time printed on each photo. |
 | Item name | Required. |
 | Short description | |
 | Area it was used in | |
@@ -26,6 +26,12 @@ Open a report and tap **Export**:
 - **PDF, large photos** - one item per page.
 - **Excel, pictures in cells** - one row per item; photo and QR code are placed inside their cells (needs Excel 365 / 2021 or newer).
 - **Excel, floating pictures** - same sheet with pictures floating over the cells, for other spreadsheet apps.
+
+When an item has several photos, the export screen asks how to show it:
+
+- **Repeat the item for every photo** - 33 photos give 33 entries, numbered "1 of 33" and so on. If the
+  quantity equals the number of photos, each entry shows quantity 1 so totals stay correct.
+- **Show the item once with all its photos** - photos are placed together (extra columns in Excel).
 
 Photos are embedded at full resolution (the original JPEG bytes, not a re-compressed copy), so
 zooming into the PDF or enlarging the picture in Excel shows full detail. The file can then be

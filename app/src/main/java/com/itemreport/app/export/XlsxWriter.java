@@ -13,7 +13,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 /**
- * Writes an .xlsx workbook with one row per item. Photos are stored inside the
+ * Writes an .xlsx workbook with one row per report entry. Photos are stored inside the
  * workbook byte-for-byte (full resolution) and shown scaled down in the Photo column.
  */
 public final class XlsxWriter {
@@ -66,24 +66,24 @@ public final class XlsxWriter {
         StringBuilder rows = new StringBuilder();
 
         rows.append("<row r=\"1\" ht=\"22\" customHeight=\"1\">");
+        int extra = 0;
+        boolean labels = false;
+        for (ExportItem it : data.items) {
+            extra = Math.max(extra, it.morePhotos.size());
+            if (it.photoLabel != null && !it.photoLabel.isEmpty()) labels = true;
+        }
+        int labelCol = labels ? HEADERS.length : -1;
+        int extraCol = HEADERS.length + (labels ? 1 : 0);
+        int columns = extraCol + extra;
+
         for (int c = 0; c < HEADERS.length; c++) text(rows, c, 1, HEADERS[c], 1);
+        if (labels) text(rows, labelCol, 1, "Photo no.", 1);
+        for (int i = 0; i < extra; i++) text(rows, extraCol + i, 1, "Photo " + (i + 2), 1);
         rows.append("</row>");
 
         int r = 2;
         for (ExportItem it : data.items) {
-            boolean hasPic = false;
-            if (it.photoPath != null) {
-                File f = new File(it.photoPath);
-                if (f.isFile()) {
-                    try {
-                        JpegInfo info = JpegInfo.read(f);
-                        pics.add(new Pic(f, null, "jpeg", r, 1, info.width, info.height));
-                        hasPic = true;
-                    } catch (IOException ignored) {
-                        hasPic = false;
-                    }
-                }
-            }
+            boolean hasPic = addPhoto(pics, it.photoPath, r, 1);
             rows.append("<row r=\"").append(r).append("\" ht=\"114\" customHeight=\"1\">");
             text(rows, 0, r, it.uid, 4);
             if (hasPic && inCell) picCell(rows, 1, r, pics.size());
@@ -111,6 +111,13 @@ public final class XlsxWriter {
             text(rows, 16, r, it.condition, 2);
             text(rows, 17, r, it.conditionAt, 2);
             text(rows, 18, r, it.photoTaken, 2);
+            if (labels) text(rows, labelCol, r, it.photoLabel, 3);
+            for (int i = 0; i < extra; i++) {
+                int col = extraCol + i;
+                boolean added = i < it.morePhotos.size() && addPhoto(pics, it.morePhotos.get(i), r, col);
+                if (added && inCell) picCell(rows, col, r, pics.size());
+                else text(rows, col, r, "", 3);
+            }
             rows.append("</row>");
             r++;
         }
@@ -145,7 +152,7 @@ public final class XlsxWriter {
                             : "")
                             + "</Relationships>");
             entry(zip, "xl/styles.xml", styles());
-            entry(zip, "xl/worksheets/sheet1.xml", sheet1(rows, lastRow, floating));
+            entry(zip, "xl/worksheets/sheet1.xml", sheet1(rows, lastRow, columns, labelCol, floating));
             entry(zip, "xl/worksheets/sheet2.xml", sheet2(data));
 
             if (floating) {
@@ -228,6 +235,19 @@ public final class XlsxWriter {
         }
     }
 
+    private static boolean addPhoto(ArrayList<Pic> pics, String path, int row, int col) {
+        if (path == null) return false;
+        File f = new File(path);
+        if (!f.isFile()) return false;
+        try {
+            JpegInfo info = JpegInfo.read(f);
+            pics.add(new Pic(f, null, "jpeg", row, col, info.width, info.height));
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     private static String imageRels(ArrayList<Pic> pics) {
         StringBuilder rel = new StringBuilder();
         rel.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
@@ -304,7 +324,8 @@ public final class XlsxWriter {
                 + "</styleSheet>";
     }
 
-    private static String sheet1(StringBuilder rows, int lastRow, boolean images) {
+    private static String sheet1(StringBuilder rows, int lastRow, int columns, int labelCol,
+                                 boolean images) {
         StringBuilder sb = new StringBuilder(rows.length() + 2048);
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
                 .append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
@@ -312,12 +333,13 @@ public final class XlsxWriter {
                 .append("<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>")
                 .append("</sheetView></sheetViews>")
                 .append("<sheetFormatPr defaultRowHeight=\"15\"/><cols>");
-        for (int c = 0; c < COL_WIDTHS.length; c++) {
+        for (int c = 0; c < columns; c++) {
+            double width = c < COL_WIDTHS.length ? COL_WIDTHS[c] : (c == labelCol ? 12 : COL_WIDTHS[1]);
             sb.append("<col min=\"").append(c + 1).append("\" max=\"").append(c + 1)
-                    .append("\" width=\"").append(COL_WIDTHS[c]).append("\" customWidth=\"1\"/>");
+                    .append("\" width=\"").append(width).append("\" customWidth=\"1\"/>");
         }
         sb.append("</cols><sheetData>").append(rows).append("</sheetData>");
-        sb.append("<autoFilter ref=\"A1:").append(colName(HEADERS.length - 1))
+        sb.append("<autoFilter ref=\"A1:").append(colName(columns - 1))
                 .append(Math.max(lastRow, 1)).append("\"/>");
         sb.append("<pageMargins left=\"0.4\" right=\"0.4\" top=\"0.5\" bottom=\"0.5\" header=\"0.3\" footer=\"0.3\"/>");
         sb.append("<pageSetup orientation=\"landscape\" fitToHeight=\"0\"/>");
@@ -332,7 +354,8 @@ public final class XlsxWriter {
                 {"ID prefix", data.prefix},
                 {"Report created", data.created},
                 {"Exported", data.generated},
-                {"Number of items", String.valueOf(data.items.size())}
+                {"Number of items", String.valueOf(data.itemCount)},
+                {"Rows in this file", String.valueOf(data.items.size())}
         };
         StringBuilder sb = new StringBuilder();
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
@@ -343,7 +366,7 @@ public final class XlsxWriter {
             int r = i + 1;
             sb.append("<row r=\"").append(r).append("\">");
             text(sb, 0, r, info[i][0], 4);
-            if (i == 4) value(sb, 1, r, info[i][1]);
+            if (i >= 4) value(sb, 1, r, info[i][1]);
             else text(sb, 1, r, info[i][1], 2);
             sb.append("</row>");
         }
@@ -359,8 +382,8 @@ public final class XlsxWriter {
                 .append("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
         for (int i = 0; i < pics.size(); i++) {
             Pic p = pics.get(i);
-            int boxW = p.col == 1 ? BOX_W : QR_BOX;
-            int boxH = p.col == 1 ? BOX_H : QR_BOX;
+            int boxW = p.col == 2 ? QR_BOX : BOX_W;
+            int boxH = p.col == 2 ? QR_BOX : BOX_H;
             double scale = Math.min((double) boxW / p.w, (double) boxH / p.h);
             long cx = Math.round(p.w * scale * EMU);
             long cy = Math.round(p.h * scale * EMU);

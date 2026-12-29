@@ -42,7 +42,7 @@ object Photos {
 
     /**
      * Turns a camera or gallery file into an upright, full-resolution JPEG in the
-     * app's photo folder. The source file is deleted afterwards.
+     * app's photo folder, with a thumbnail. The caller removes the source file.
      */
     fun importImage(context: Context, src: File, useExifTime: Boolean): Imported {
         var orientation = ExifInterface.ORIENTATION_NORMAL
@@ -69,7 +69,6 @@ object Photos {
         bounds.inJustDecodeBounds = true
         BitmapFactory.decodeFile(src.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            src.delete()
             throw IOException("This file is not a readable image")
         }
         var sample = 1
@@ -111,8 +110,15 @@ object Photos {
         } finally {
             bmp.recycle()
         }
-        src.delete()
+        makeThumb(out, thumbFor(out.absolutePath))
         return Imported(out, takenAt)
+    }
+
+    /** Deletes a photo file and its thumbnail. */
+    fun delete(path: String) {
+        if (path.isEmpty()) return
+        File(path).delete()
+        thumbFor(path).delete()
     }
 
     /** Writes a copy of [src] with [text] printed in the bottom-right corner. */

@@ -37,6 +37,7 @@
 
         <activity
             android:name=".ItemActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="false"
             android:windowSoftInputMode="adjustResize|stateHidden" />
 

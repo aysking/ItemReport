@@ -1,5 +1,7 @@
 package com.itemreport.app.export;
 
+import java.util.ArrayList;
+
 /** One item row, already formatted for output. */
 public final class ExportItem {
     public String uid = "";
@@ -21,8 +23,13 @@ public final class ExportItem {
     public String photoTaken = "";
     /** Absolute path of the JPEG to embed, or null. */
     public String photoPath;
+    /** Further photos of the same item, shown together with the first one. */
+    public final ArrayList<String> morePhotos = new ArrayList<>();
+    /** "5 of 33" when the item is repeated per photo, "33 photos" when grouped, else empty. */
+    public String photoLabel = "";
 
     /** Combined text used in the PDF. */
+    public String quantityText = "";
     public String dimensionsText = "";
     public String weightText = "";
     public String locationText = "";

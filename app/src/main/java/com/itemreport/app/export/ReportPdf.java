@@ -90,8 +90,11 @@ public final class ReportPdf {
             float yy = M + t.height + 4;
             StringBuilder sub = new StringBuilder();
             sub.append("Generated ").append(data.generated);
-            sub.append("   |   ").append(data.items.size())
-                    .append(data.items.size() == 1 ? " item" : " items");
+            sub.append("   |   ").append(data.itemCount)
+                    .append(data.itemCount == 1 ? " item" : " items");
+            if (data.items.size() != data.itemCount) {
+                sub.append(" in ").append(data.items.size()).append(" entries");
+            }
             if (data.prefix != null && !data.prefix.isEmpty()) {
                 sub.append("   |   ID prefix ").append(data.prefix);
             }
@@ -127,7 +130,7 @@ public final class ReportPdf {
         ArrayList<String[]> rows = new ArrayList<>();
         rows.add(new String[]{"Description", it.description});
         rows.add(new String[]{"Area used in", it.area});
-        rows.add(new String[]{"Quantity", it.quantity});
+        rows.add(new String[]{"Quantity", it.quantityText});
         rows.add(new String[]{"Dimensions", it.dimensionsText});
         rows.add(new String[]{"Weight", it.weightText});
         rows.add(new String[]{"Storage", it.locationText});
@@ -135,6 +138,10 @@ public final class ReportPdf {
         rows.add(new String[]{"Condition as of", it.conditionAt});
         if (it.photoTaken != null && !it.photoTaken.isEmpty()) {
             rows.add(new String[]{"Photo taken", it.photoTaken});
+        }
+
+        if (it.photoLabel != null && !it.photoLabel.isEmpty()) {
+            rows.add(new String[]{"Photo", it.photoLabel});
         }
 
         boolean hasQr = it.qr != null && it.qr.length > 0;
@@ -162,28 +169,7 @@ public final class ReportPdf {
 
         // photo
         float top = y;
-        PdfWriter.Image img = null;
-        if (it.photoPath != null) {
-            File f = new File(it.photoPath);
-            if (f.isFile()) {
-                try {
-                    img = pdf.addJpeg(f);
-                } catch (IOException e) {
-                    img = null;
-                }
-            }
-        }
-        pdf.fillRect(M, top, photoW, photoH, SOFT);
-        if (img != null) {
-            float scale = Math.min(photoW / img.width, photoH / img.height);
-            float dw = img.width * scale;
-            float dh = img.height * scale;
-            pdf.image(img, M + (photoW - dw) / 2, top + (photoH - dh) / 2, dw, dh);
-        } else {
-            String np = "No photo";
-            pdf.text(np, M + (photoW - PdfWriter.textWidth(np, 9, false)) / 2,
-                    top + photoH / 2 - 6, 9, false, MUTED);
-        }
+        drawPhoto(it.photoPath, M, top, photoW, photoH);
 
         // fields
         float fy = large ? top + photoH + 14 : top;
@@ -199,9 +185,57 @@ public final class ReportPdf {
         if (hasQr) fy = Math.max(fy, fieldsTop + qrSize + 4);
         float end = large ? fy : Math.max(top + photoH, fy);
         y = end + 10;
+        if (!it.morePhotos.isEmpty()) photoGrid(it, large ? 2 : 4);
         if (!large) {
             pdf.line(M, y, M + CW, y, RULE, 0.5f);
             y += 12;
+        }
+    }
+
+    private void drawPhoto(String path, float x, float yTop, float w, float h) {
+        PdfWriter.Image img = null;
+        if (path != null) {
+            File f = new File(path);
+            if (f.isFile()) {
+                try {
+                    img = pdf.addJpeg(f);
+                } catch (IOException e) {
+                    img = null;
+                }
+            }
+        }
+        pdf.fillRect(x, yTop, w, h, SOFT);
+        if (img != null) {
+            float scale = Math.min(w / img.width, h / img.height);
+            float dw = img.width * scale;
+            float dh = img.height * scale;
+            pdf.image(img, x + (w - dw) / 2, yTop + (h - dh) / 2, dw, dh);
+        } else {
+            String np = "No photo";
+            pdf.text(np, x + (w - PdfWriter.textWidth(np, 9, false)) / 2,
+                    yTop + h / 2 - 6, 9, false, MUTED);
+        }
+    }
+
+    /** Draws the second and later photos of an item in rows, over as many pages as needed. */
+    private void photoGrid(ExportItem it, int columns) throws IOException {
+        float gap = 8f;
+        float w = (CW - gap * (columns - 1)) / columns;
+        float h = w * 0.75f;
+        float caption = 13f;
+        int total = it.morePhotos.size() + 1;
+        for (int i = 0; i < it.morePhotos.size(); i++) {
+            int col = i % columns;
+            if (col == 0 && y + h + caption > BOTTOM) {
+                newPage();
+                Block t = prep(it.uid + "  " + it.name + " (photos continued)", CW, 9.5f, true, INK, 1);
+                draw(t, M, y);
+                y += t.height + 8;
+            }
+            float x = M + col * (w + gap);
+            drawPhoto(it.morePhotos.get(i), x, y, w, h);
+            pdf.text((i + 2) + " of " + total, x, y + h + 2, 7, false, MUTED);
+            if (col == columns - 1 || i == it.morePhotos.size() - 1) y += h + caption + 4;
         }
     }
 

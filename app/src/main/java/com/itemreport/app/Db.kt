@@ -16,13 +16,18 @@ data class Report(
     var itemCount: Int = 0
 )
 
+/** One picture of an item. [shown] is the file used in reports (stamped or same as [orig]). */
+data class Photo(
+    var orig: String = "",
+    var shown: String = "",
+    var takenAt: Long = 0
+)
+
 data class Item(
     var id: Long = 0,
     var reportId: Long = 0,
     var uid: String = "",
-    var photoOrig: String? = null,
-    var photoFinal: String? = null,
-    var photoAt: Long = 0,
+    var photos: List<Photo> = emptyList(),
     var stamped: Boolean = false,
     var name: String = "",
     var description: String = "",
@@ -42,7 +47,7 @@ data class Item(
 )
 
 class Db private constructor(context: Context) :
-    SQLiteOpenHelper(context, "itemreport.db", null, 1) {
+    SQLiteOpenHelper(context, "itemreport.db", null, 2) {
 
     companion object {
         @Volatile
@@ -99,9 +104,32 @@ class Db private constructor(context: Context) :
                 "condition_at INTEGER NOT NULL)"
         )
         db.execSQL("CREATE INDEX items_report ON items(report_id)")
+        createPhotosTable(db)
+    }
+
+    private fun createPhotosTable(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE photos (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                "item_id INTEGER NOT NULL, " +
+                "pos INTEGER NOT NULL, " +
+                "path_orig TEXT NOT NULL, " +
+                "path_final TEXT NOT NULL, " +
+                "taken_at INTEGER NOT NULL)"
+        )
+        db.execSQL("CREATE INDEX photos_item ON photos(item_id)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            // Version 1 kept a single photo in the items table.
+            createPhotosTable(db)
+            db.execSQL(
+                "INSERT INTO photos (item_id, pos, path_orig, path_final, taken_at) " +
+                    "SELECT id, 0, photo_orig, COALESCE(photo_final, photo_orig), photo_at " +
+                    "FROM items WHERE photo_orig IS NOT NULL ORDER BY id"
+            )
+        }
     }
 
     // ---------- reports ----------
@@ -149,6 +177,11 @@ class Db private constructor(context: Context) :
         val db = writableDatabase
         db.beginTransaction()
         try {
+            db.delete(
+                "photos",
+                "item_id IN (SELECT id FROM items WHERE report_id = ?)",
+                arrayOf(id.toString())
+            )
             db.delete("items", "report_id = ?", arrayOf(id.toString()))
             db.delete("reports", "id = ?", arrayOf(id.toString()))
             db.setTransactionSuccessful()
@@ -176,16 +209,36 @@ class Db private constructor(context: Context) :
         ).use { c ->
             while (c.moveToNext()) out.add(readItem(c))
         }
+        val byItem = HashMap<Long, ArrayList<Photo>>()
+        readableDatabase.rawQuery(
+            "SELECT p.* FROM photos p JOIN items i ON i.id = p.item_id " +
+                "WHERE i.report_id = ? ORDER BY p.item_id, p.pos",
+            arrayOf(reportId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                byItem.getOrPut(c.lng("item_id")) { ArrayList() }.add(readPhoto(c))
+            }
+        }
+        for (item in out) item.photos = byItem[item.id] ?: emptyList()
         return out
     }
 
     fun item(id: Long): Item? {
-        return readableDatabase.rawQuery(
+        val item = readableDatabase.rawQuery(
             "SELECT * FROM items WHERE id = ?",
             arrayOf(id.toString())
         ).use { c ->
             if (c.moveToFirst()) readItem(c) else null
+        } ?: return null
+        val photos = ArrayList<Photo>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM photos WHERE item_id = ? ORDER BY pos",
+            arrayOf(id.toString())
+        ).use { c ->
+            while (c.moveToNext()) photos.add(readPhoto(c))
         }
+        item.photos = photos
+        return item
     }
 
     /** Inserts the item and gives it the next sequential ID of its report. */
@@ -206,6 +259,7 @@ class Db private constructor(context: Context) :
             }
             item.uid = formatUid(prefix, seq)
             val id = db.insertOrThrow("items", null, values(item))
+            writePhotos(db, id, item.photos)
             db.execSQL(
                 "UPDATE reports SET next_seq = ? WHERE id = ?",
                 arrayOf<Any>(seq + 1, item.reportId)
@@ -219,20 +273,56 @@ class Db private constructor(context: Context) :
     }
 
     fun updateItem(item: Item) {
-        writableDatabase.update("items", values(item), "id = ?", arrayOf(item.id.toString()))
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.update("items", values(item), "id = ?", arrayOf(item.id.toString()))
+            db.delete("photos", "item_id = ?", arrayOf(item.id.toString()))
+            writePhotos(db, item.id, item.photos)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun deleteItem(id: Long) {
-        writableDatabase.delete("items", "id = ?", arrayOf(id.toString()))
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("photos", "item_id = ?", arrayOf(id.toString()))
+            db.delete("items", "id = ?", arrayOf(id.toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
+
+    private fun writePhotos(db: SQLiteDatabase, itemId: Long, photos: List<Photo>) {
+        for ((index, p) in photos.withIndex()) {
+            val v = ContentValues()
+            v.put("item_id", itemId)
+            v.put("pos", index)
+            v.put("path_orig", p.orig)
+            v.put("path_final", p.shown)
+            v.put("taken_at", p.takenAt)
+            db.insertOrThrow("photos", null, v)
+        }
+    }
+
+    private fun readPhoto(c: Cursor): Photo = Photo(
+        orig = c.str("path_orig"),
+        shown = c.str("path_final"),
+        takenAt = c.lng("taken_at")
+    )
 
     private fun values(i: Item): ContentValues {
         val v = ContentValues()
         v.put("report_id", i.reportId)
         v.put("uid", i.uid)
-        v.put("photo_orig", i.photoOrig)
-        v.put("photo_final", i.photoFinal)
-        v.put("photo_at", i.photoAt)
+        // Columns from version 1; pictures now live in the photos table.
+        v.putNull("photo_orig")
+        v.putNull("photo_final")
+        v.put("photo_at", 0L)
         v.put("stamped", if (i.stamped) 1 else 0)
         v.put("name", i.name)
         v.put("description", i.description)
@@ -256,9 +346,6 @@ class Db private constructor(context: Context) :
         id = c.lng("id"),
         reportId = c.lng("report_id"),
         uid = c.str("uid"),
-        photoOrig = c.strOrNull("photo_orig"),
-        photoFinal = c.strOrNull("photo_final"),
-        photoAt = c.lng("photo_at"),
         stamped = c.lng("stamped") != 0L,
         name = c.str("name"),
         description = c.str("description"),
@@ -278,11 +365,6 @@ class Db private constructor(context: Context) :
     )
 
     private fun Cursor.str(name: String): String = getString(getColumnIndexOrThrow(name)) ?: ""
-
-    private fun Cursor.strOrNull(name: String): String? {
-        val i = getColumnIndexOrThrow(name)
-        return if (isNull(i)) null else getString(i)
-    }
 
     private fun Cursor.lng(name: String): Long = getLong(getColumnIndexOrThrow(name))
 }

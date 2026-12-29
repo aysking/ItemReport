@@ -68,43 +68,83 @@ object Exporter {
         return parts.joinToString(", ")
     }
 
-    /** Builds the file in the cache folder and returns it. Call off the main thread. */
-    fun export(context: Context, report: Report, items: List<Item>, kind: Int): File {
+    /**
+     * Fills in one report entry showing [photos].
+     * [index] is the position of the photo when the item is repeated once per photo, else -1.
+     */
+    private fun entry(item: Item, photos: List<Photo>, index: Int, total: Int): ExportItem {
+        val e = ExportItem()
+        e.uid = item.uid
+        e.name = item.name
+        e.description = item.description
+        e.area = item.area
+        e.quantity = item.quantity
+        e.quantityText = item.quantity
+        e.length = item.length
+        e.width = item.width
+        e.height = item.height
+        e.dimUnit = if (dimensionsText(item).isEmpty()) "" else item.dimUnit
+        e.weight = item.weight
+        e.weightUnit = if (item.weight.isBlank()) "" else item.weightUnit
+        e.aisle = item.aisle
+        e.rack = item.rack
+        e.shelf = item.shelf
+        e.condition = item.condition
+        e.conditionAt = formatTime(item.conditionAt)
+        e.dimensionsText = dimensionsText(item)
+        e.weightText = weightText(item)
+        e.locationText = locationText(item)
+        val first = photos.firstOrNull()
+        if (first != null) {
+            e.photoPath = first.shown
+            for (p in photos.drop(1)) e.morePhotos.add(p.shown)
+            val from = formatTime(photos.minOf { it.takenAt })
+            val to = formatTime(photos.maxOf { it.takenAt })
+            e.photoTaken = if (from == to) from else "$from to $to"
+        }
+        if (index >= 0 && total > 1) {
+            e.photoLabel = (index + 1).toString() + " of " + total
+            // One photo per piece: each entry stands for a single piece, so that
+            // adding up the quantity column still gives the real total.
+            if (item.quantity.trim().toDoubleOrNull() == total.toDouble()) {
+                e.quantity = "1"
+                e.quantityText = "1 (item total $total)"
+            }
+        } else if (photos.size > 1) {
+            e.photoLabel = photos.size.toString() + " photos"
+        }
+        val captured = Qr.captureTime(first != null, first?.takenAt ?: 0L, item.conditionAt)
+        e.qr = Qr.matrix(Qr.text(item.uid, item.name, captured))
+        return e
+    }
+
+    /**
+     * Builds the file in the cache folder and returns it. Call off the main thread.
+     * [repeat] true: an item appears once for every photo it has;
+     * false: an item appears once, with all of its photos together.
+     */
+    fun export(
+        context: Context,
+        report: Report,
+        items: List<Item>,
+        kind: Int,
+        repeat: Boolean
+    ): File {
         val data = ReportData()
         data.title = report.title
         data.prefix = report.prefix
         data.created = formatTime(report.createdAt)
         data.generated = formatTime(System.currentTimeMillis())
+        data.itemCount = items.size
         for (item in items) {
-            val e = ExportItem()
-            e.uid = item.uid
-            e.name = item.name
-            e.description = item.description
-            e.area = item.area
-            e.quantity = item.quantity
-            e.length = item.length
-            e.width = item.width
-            e.height = item.height
-            e.dimUnit = if (dimensionsText(item).isEmpty()) "" else item.dimUnit
-            e.weight = item.weight
-            e.weightUnit = if (item.weight.isBlank()) "" else item.weightUnit
-            e.aisle = item.aisle
-            e.rack = item.rack
-            e.shelf = item.shelf
-            e.condition = item.condition
-            e.conditionAt = formatTime(item.conditionAt)
-            e.dimensionsText = dimensionsText(item)
-            e.weightText = weightText(item)
-            e.locationText = locationText(item)
-            val photo = item.photoFinal
-            val hasPhoto = photo != null && File(photo).isFile
-            if (hasPhoto) {
-                e.photoPath = photo
-                e.photoTaken = formatTime(item.photoAt)
+            val photos = item.photos.filter { File(it.shown).isFile }
+            if (repeat && photos.size > 1) {
+                for ((index, p) in photos.withIndex()) {
+                    data.items.add(entry(item, listOf(p), index, photos.size))
+                }
+            } else {
+                data.items.add(entry(item, photos, -1, photos.size))
             }
-            val captured = Qr.captureTime(hasPhoto, item.photoAt, item.conditionAt)
-            e.qr = Qr.matrix(Qr.text(item.uid, item.name, captured))
-            data.items.add(e)
         }
 
         val dir = File(context.cacheDir, "exports")
