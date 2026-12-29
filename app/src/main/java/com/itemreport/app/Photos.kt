@@ -162,6 +162,26 @@ object Photos {
         }
     }
 
+    /** Writes a smaller copy of [src], at most [maxEdge] pixels on the long side. */
+    fun compress(src: File, dst: File, maxEdge: Int, quality: Int) {
+        var bmp = loadScaled(src, maxEdge) ?: throw IOException("Could not read a photo")
+        try {
+            val scale = maxEdge.toFloat() / max(bmp.width, bmp.height)
+            if (scale < 1f) {
+                val w = max(1, (bmp.width * scale).toInt())
+                val h = max(1, (bmp.height * scale).toInt())
+                val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
+                if (scaled !== bmp) {
+                    bmp.recycle()
+                    bmp = scaled
+                }
+            }
+            writeJpeg(bmp, dst, quality)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
     /** Decodes [file] to roughly [maxEdge] pixels on the long side. */
     fun loadScaled(file: File, maxEdge: Int): Bitmap? {
         if (!file.isFile) return null

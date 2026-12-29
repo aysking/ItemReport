@@ -20,12 +20,13 @@ Android app for recording items with photos and exporting the list as a PDF or E
 
 ## Export
 
-Open a report and tap **Export**:
+Open a report and tap **Export**. The export screen sets up the report and remembers the choices:
 
-- **PDF, compact** - about three items per A4 page.
-- **PDF, large photos** - one item per page.
-- **Excel, pictures in cells** - one row per item; photo and QR code are placed inside their cells (needs Excel 365 / 2021 or newer).
-- **Excel, floating pictures** - same sheet with pictures floating over the cells, for other spreadsheet apps.
+- **File type** - PDF, Excel with pictures in cells (Excel 365 / 2021+), or Excel with floating pictures.
+- **Photo quality** - full resolution, compressed (1600 px) or smallest (1000 px).
+- **Photo size** - small, medium, large or full width (PDF).
+- **Heading** - report title and an optional second line.
+- **Fields and columns** - leave out, rename or reorder.
 
 When an item has several photos, the export screen asks how to show it:
 
@@ -33,7 +34,7 @@ When an item has several photos, the export screen asks how to show it:
   quantity equals the number of photos, each entry shows quantity 1 so totals stay correct.
 - **Show the item once with all its photos** - photos are placed together (extra columns in Excel).
 
-Photos are embedded at full resolution (the original JPEG bytes, not a re-compressed copy), so
+With full quality, photos are embedded at full resolution (the original JPEG bytes, not a re-compressed copy), so
 zooming into the PDF or enlarging the picture in Excel shows full detail. The file can then be
 shared, opened, or saved to the phone.
 

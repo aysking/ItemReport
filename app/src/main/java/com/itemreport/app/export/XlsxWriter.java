@@ -18,14 +18,74 @@ import java.util.zip.ZipOutputStream;
  */
 public final class XlsxWriter {
 
-    private static final String[] HEADERS = {
-            "ID", "Photo", "QR code", "Item name", "Short description", "Area used in", "Quantity",
-            "Length", "Width", "Height", "Dim. unit", "Weight", "Weight unit",
-            "Aisle", "Rack", "Shelf", "Condition", "Condition as of", "Photo taken"
-    };
-    private static final double[] COL_WIDTHS = {
-            14, 28, 21, 26, 40, 20, 10, 10, 10, 10, 10, 10, 11, 10, 10, 10, 16, 20, 20
-    };
+    /** One worksheet column. {@code index} is the extra photo number for the "more" kind. */
+    private static final class Col {
+        final String key;
+        final String header;
+        final double width;
+        final int index;
+
+        Col(String key, String header, double width, int index) {
+            this.key = key;
+            this.header = header;
+            this.width = width;
+            this.index = index;
+        }
+    }
+
+    private static ArrayList<Col> columns(ReportData data) {
+        int extra = 0;
+        boolean labels = false;
+        for (ExportItem it : data.items) {
+            extra = Math.max(extra, it.morePhotos.size());
+            if (it.photoLabel != null && !it.photoLabel.isEmpty()) labels = true;
+        }
+        ArrayList<Col> out = new ArrayList<>();
+        for (Field f : data.fields) {
+            if (!f.visible) continue;
+            // Fields made of several values get one column per value.
+            String pre = f.renamed() ? f.label + " - " : "";
+            switch (f.key) {
+                case Field.DIMENSIONS:
+                    out.add(new Col("length", pre + "Length", 10, 0));
+                    out.add(new Col("width", pre + "Width", 10, 0));
+                    out.add(new Col("height", pre + "Height", 10, 0));
+                    out.add(new Col("dimUnit", pre + "Dim. unit", 10, 0));
+                    break;
+                case Field.WEIGHT:
+                    out.add(new Col(Field.WEIGHT, f.label, 10, 0));
+                    out.add(new Col("weightUnit", pre + "Weight unit", 11, 0));
+                    break;
+                case Field.STORAGE:
+                    out.add(new Col("aisle", pre + "Aisle", 10, 0));
+                    out.add(new Col("rack", pre + "Rack", 10, 0));
+                    out.add(new Col("shelf", pre + "Shelf", 10, 0));
+                    break;
+                case Field.PHOTO_NO:
+                    if (labels) out.add(new Col(f.key, f.label, 12, 0));
+                    break;
+                default:
+                    out.add(new Col(f.key, f.label, width(f.key), 0));
+            }
+        }
+        if (data.shows(Field.PHOTO)) {
+            for (int i = 0; i < extra; i++) out.add(new Col("more", "Photo " + (i + 2), 28, i));
+        }
+        return out;
+    }
+
+    private static double width(String key) {
+        switch (key) {
+            case Field.UID: return 14;
+            case Field.PHOTO: return 28;
+            case Field.QR: return 21;
+            case Field.NAME: return 26;
+            case Field.DESCRIPTION: return 40;
+            case Field.QUANTITY: return 10;
+            case Field.CONDITION: return 16;
+            default: return 20;
+        }
+    }
 
     private static final int EMU = 9525;
     private static final int BOX_W = 189;
@@ -65,59 +125,22 @@ public final class XlsxWriter {
         ArrayList<Pic> pics = new ArrayList<>();
         StringBuilder rows = new StringBuilder();
 
-        rows.append("<row r=\"1\" ht=\"22\" customHeight=\"1\">");
-        int extra = 0;
-        boolean labels = false;
-        for (ExportItem it : data.items) {
-            extra = Math.max(extra, it.morePhotos.size());
-            if (it.photoLabel != null && !it.photoLabel.isEmpty()) labels = true;
+        ArrayList<Col> cols = columns(data);
+        boolean pictures = false;
+        for (Col c : cols) {
+            if (c.key.equals(Field.PHOTO) || c.key.equals(Field.QR)) pictures = true;
         }
-        int labelCol = labels ? HEADERS.length : -1;
-        int extraCol = HEADERS.length + (labels ? 1 : 0);
-        int columns = extraCol + extra;
 
-        for (int c = 0; c < HEADERS.length; c++) text(rows, c, 1, HEADERS[c], 1);
-        if (labels) text(rows, labelCol, 1, "Photo no.", 1);
-        for (int i = 0; i < extra; i++) text(rows, extraCol + i, 1, "Photo " + (i + 2), 1);
+        rows.append("<row r=\"1\" ht=\"22\" customHeight=\"1\">");
+        for (int c = 0; c < cols.size(); c++) text(rows, c, 1, cols.get(c).header, 1);
         rows.append("</row>");
 
         int r = 2;
         for (ExportItem it : data.items) {
-            boolean hasPic = addPhoto(pics, it.photoPath, r, 1);
-            rows.append("<row r=\"").append(r).append("\" ht=\"114\" customHeight=\"1\">");
-            text(rows, 0, r, it.uid, 4);
-            if (hasPic && inCell) picCell(rows, 1, r, pics.size());
-            else text(rows, 1, r, hasPic ? "" : "No photo", 3);
-            boolean hasQr = it.qr != null && it.qr.length > 0;
-            if (hasQr) {
-                int side = it.qr.length * QR_SCALE;
-                pics.add(new Pic(null, PngWriter.fromMatrix(it.qr, QR_SCALE), "png", r, 2, side, side));
-            }
-            if (hasQr && inCell) picCell(rows, 2, r, pics.size());
-            else text(rows, 2, r, "", 3);
-            text(rows, 3, r, it.name, 2);
-            text(rows, 4, r, it.description, 2);
-            text(rows, 5, r, it.area, 2);
-            value(rows, 6, r, it.quantity);
-            value(rows, 7, r, it.length);
-            value(rows, 8, r, it.width);
-            value(rows, 9, r, it.height);
-            text(rows, 10, r, it.dimUnit, 3);
-            value(rows, 11, r, it.weight);
-            text(rows, 12, r, it.weightUnit, 3);
-            text(rows, 13, r, it.aisle, 3);
-            text(rows, 14, r, it.rack, 3);
-            text(rows, 15, r, it.shelf, 3);
-            text(rows, 16, r, it.condition, 2);
-            text(rows, 17, r, it.conditionAt, 2);
-            text(rows, 18, r, it.photoTaken, 2);
-            if (labels) text(rows, labelCol, r, it.photoLabel, 3);
-            for (int i = 0; i < extra; i++) {
-                int col = extraCol + i;
-                boolean added = i < it.morePhotos.size() && addPhoto(pics, it.morePhotos.get(i), r, col);
-                if (added && inCell) picCell(rows, col, r, pics.size());
-                else text(rows, col, r, "", 3);
-            }
+            rows.append("<row r=\"").append(r).append('"');
+            if (pictures) rows.append(" ht=\"114\" customHeight=\"1\"");
+            rows.append('>');
+            for (int c = 0; c < cols.size(); c++) cell(rows, pics, cols.get(c), c, r, it, inCell);
             rows.append("</row>");
             r++;
         }
@@ -152,7 +175,7 @@ public final class XlsxWriter {
                             : "")
                             + "</Relationships>");
             entry(zip, "xl/styles.xml", styles());
-            entry(zip, "xl/worksheets/sheet1.xml", sheet1(rows, lastRow, columns, labelCol, floating));
+            entry(zip, "xl/worksheets/sheet1.xml", sheet1(rows, lastRow, cols, floating));
             entry(zip, "xl/worksheets/sheet2.xml", sheet2(data));
 
             if (floating) {
@@ -233,6 +256,54 @@ public final class XlsxWriter {
                 }
             }
         }
+    }
+
+    private static void cell(StringBuilder rows, ArrayList<Pic> pics, Col col, int c, int r,
+                             ExportItem it, boolean inCell) throws IOException {
+        switch (col.key) {
+            case Field.UID: text(rows, c, r, it.uid, 4); break;
+            case Field.PHOTO:
+                photoCell(rows, pics, it.photoPath, c, r, inCell, "No photo");
+                break;
+            case "more":
+                photoCell(rows, pics, col.index < it.morePhotos.size()
+                        ? it.morePhotos.get(col.index) : null, c, r, inCell, "");
+                break;
+            case Field.QR:
+                boolean hasQr = it.qr != null && it.qr.length > 0;
+                if (hasQr) {
+                    int side = it.qr.length * QR_SCALE;
+                    pics.add(new Pic(null, PngWriter.fromMatrix(it.qr, QR_SCALE), "png", r, c, side, side));
+                }
+                if (hasQr && inCell) picCell(rows, c, r, pics.size());
+                else text(rows, c, r, "", 3);
+                break;
+            case Field.NAME: text(rows, c, r, it.name, 2); break;
+            case Field.DESCRIPTION: text(rows, c, r, it.description, 2); break;
+            case Field.AREA: text(rows, c, r, it.area, 2); break;
+            case Field.QUANTITY: value(rows, c, r, it.quantity); break;
+            case "length": value(rows, c, r, it.length); break;
+            case "width": value(rows, c, r, it.width); break;
+            case "height": value(rows, c, r, it.height); break;
+            case "dimUnit": text(rows, c, r, it.dimUnit, 3); break;
+            case Field.WEIGHT: value(rows, c, r, it.weight); break;
+            case "weightUnit": text(rows, c, r, it.weightUnit, 3); break;
+            case "aisle": text(rows, c, r, it.aisle, 3); break;
+            case "rack": text(rows, c, r, it.rack, 3); break;
+            case "shelf": text(rows, c, r, it.shelf, 3); break;
+            case Field.CONDITION: text(rows, c, r, it.condition, 2); break;
+            case Field.CONDITION_AT: text(rows, c, r, it.conditionAt, 2); break;
+            case Field.PHOTO_TAKEN: text(rows, c, r, it.photoTaken, 2); break;
+            case Field.PHOTO_NO: text(rows, c, r, it.photoLabel, 3); break;
+            default: text(rows, c, r, "", 2);
+        }
+    }
+
+    private static void photoCell(StringBuilder rows, ArrayList<Pic> pics, String path, int c, int r,
+                                  boolean inCell, String missing) {
+        boolean added = addPhoto(pics, path, r, c);
+        if (added && inCell) picCell(rows, c, r, pics.size());
+        else text(rows, c, r, added ? "" : missing, 3);
     }
 
     private static boolean addPhoto(ArrayList<Pic> pics, String path, int row, int col) {
@@ -324,7 +395,7 @@ public final class XlsxWriter {
                 + "</styleSheet>";
     }
 
-    private static String sheet1(StringBuilder rows, int lastRow, int columns, int labelCol,
+    private static String sheet1(StringBuilder rows, int lastRow, ArrayList<Col> cols,
                                  boolean images) {
         StringBuilder sb = new StringBuilder(rows.length() + 2048);
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
@@ -333,13 +404,13 @@ public final class XlsxWriter {
                 .append("<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>")
                 .append("</sheetView></sheetViews>")
                 .append("<sheetFormatPr defaultRowHeight=\"15\"/><cols>");
-        for (int c = 0; c < columns; c++) {
-            double width = c < COL_WIDTHS.length ? COL_WIDTHS[c] : (c == labelCol ? 12 : COL_WIDTHS[1]);
+        for (int c = 0; c < cols.size(); c++) {
+            double width = cols.get(c).width;
             sb.append("<col min=\"").append(c + 1).append("\" max=\"").append(c + 1)
                     .append("\" width=\"").append(width).append("\" customWidth=\"1\"/>");
         }
         sb.append("</cols><sheetData>").append(rows).append("</sheetData>");
-        sb.append("<autoFilter ref=\"A1:").append(colName(columns - 1))
+        sb.append("<autoFilter ref=\"A1:").append(colName(cols.size() - 1))
                 .append(Math.max(lastRow, 1)).append("\"/>");
         sb.append("<pageMargins left=\"0.4\" right=\"0.4\" top=\"0.5\" bottom=\"0.5\" header=\"0.3\" footer=\"0.3\"/>");
         sb.append("<pageSetup orientation=\"landscape\" fitToHeight=\"0\"/>");
@@ -351,6 +422,7 @@ public final class XlsxWriter {
     private static String sheet2(ReportData data) {
         String[][] info = {
                 {"Report", data.title},
+                {"Subtitle", data.subtitle},
                 {"ID prefix", data.prefix},
                 {"Report created", data.created},
                 {"Exported", data.generated},
@@ -366,7 +438,7 @@ public final class XlsxWriter {
             int r = i + 1;
             sb.append("<row r=\"").append(r).append("\">");
             text(sb, 0, r, info[i][0], 4);
-            if (i >= 4) value(sb, 1, r, info[i][1]);
+            if (i >= 5) value(sb, 1, r, info[i][1]);
             else text(sb, 1, r, info[i][1], 2);
             sb.append("</row>");
         }
@@ -382,8 +454,8 @@ public final class XlsxWriter {
                 .append("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
         for (int i = 0; i < pics.size(); i++) {
             Pic p = pics.get(i);
-            int boxW = p.col == 2 ? QR_BOX : BOX_W;
-            int boxH = p.col == 2 ? QR_BOX : BOX_H;
+            int boxW = p.file == null ? QR_BOX : BOX_W;
+            int boxH = p.file == null ? QR_BOX : BOX_H;
             double scale = Math.min((double) boxW / p.w, (double) boxH / p.h);
             long cx = Math.round(p.w * scale * EMU);
             long cy = Math.round(p.h * scale * EMU);

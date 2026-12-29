@@ -8,6 +8,12 @@ import java.util.ArrayList;
 /** Lays the report out on A4 pages. */
 public final class ReportPdf {
 
+    public static final int PHOTO_SMALL = 0;
+    public static final int PHOTO_MEDIUM = 1;
+    public static final int PHOTO_LARGE = 2;
+    /** Photo across the page, one entry per page. */
+    public static final int PHOTO_FULL = 3;
+
     /** Draws text the built-in PDF fonts cannot (Arabic, Hindi, CJK, emoji...). */
     public interface TextRasterizer {
         Raster render(String text, float sizePt, boolean bold, float maxWidthPt);
@@ -51,31 +57,30 @@ public final class ReportPdf {
     private final PdfWriter pdf;
     private final ReportData data;
     private final TextRasterizer rz;
+    private final int photoSize;
     private int pageNo = 0;
     private float y;
 
-    private ReportPdf(PdfWriter pdf, ReportData data, TextRasterizer rz) {
+    private ReportPdf(PdfWriter pdf, ReportData data, int photoSize, TextRasterizer rz) {
+        this.photoSize = photoSize;
         this.pdf = pdf;
         this.data = data;
         this.rz = rz;
     }
 
-    public static void write(OutputStream os, ReportData data, boolean largePhotos,
+    public static void write(OutputStream os, ReportData data, int photoSize,
                              TextRasterizer rz) throws IOException {
         PdfWriter pdf = new PdfWriter(os, data.title);
-        ReportPdf r = new ReportPdf(pdf, data, rz);
+        ReportPdf r = new ReportPdf(pdf, data, photoSize, rz);
         r.newPage();
         if (data.items.isEmpty()) {
             pdf.text("No items in this report.", M, r.y, 11, false, MUTED);
         }
         boolean first = true;
         for (ExportItem it : data.items) {
-            if (largePhotos) {
-                if (!first) r.newPage();
-                r.item(it, true);
-            } else {
-                r.item(it, false);
-            }
+            boolean fullPage = photoSize == PHOTO_FULL && data.shows(Field.PHOTO);
+            if (fullPage && !first) r.newPage();
+            r.item(it, fullPage);
             first = false;
         }
         pdf.close();
@@ -88,6 +93,11 @@ public final class ReportPdf {
             Block t = prep(data.title, CW, 20, true, INK, 2);
             draw(t, M, M);
             float yy = M + t.height + 4;
+            if (data.subtitle != null && !data.subtitle.trim().isEmpty()) {
+                Block st = prep(data.subtitle, CW, 11, false, INK, 3);
+                draw(st, M, yy);
+                yy += st.height + 4;
+            }
             StringBuilder sub = new StringBuilder();
             sub.append("Generated ").append(data.generated);
             sub.append("   |   ").append(data.itemCount)
@@ -115,36 +125,46 @@ public final class ReportPdf {
     }
 
     private void item(ExportItem it, boolean large) throws IOException {
+        boolean showPhoto = data.shows(Field.PHOTO);
         float photoW = large ? CW : 185f;
         float photoH = large ? 400f : 150f;
+        if (!large && photoSize == PHOTO_SMALL) {
+            photoW = 112f;
+            photoH = 90f;
+        } else if (!large && photoSize == PHOTO_LARGE) {
+            photoW = 240f;
+            photoH = 195f;
+        }
         float gap = 16f;
+        if (!showPhoto) {
+            photoW = 0;
+            photoH = 0;
+            gap = 0;
+        }
         float fx = large ? M : M + photoW + gap;
         float fw = large ? CW : CW - photoW - gap;
-        float labelW = large ? 110f : 78f;
 
-        String uid = it.uid == null ? "" : it.uid;
-        float chipW = PdfWriter.textWidth(uid, 10, true) + 14;
-        Block name = prep(it.name, CW - chipW - 10, 11.5f, true, INK, 2);
-        float headH = Math.max(18f, name.height) + 8;
+        String uid = it.uid == null || !data.shows(Field.UID) ? "" : it.uid;
+        float chipW = uid.isEmpty() ? 0 : PdfWriter.textWidth(uid, 10, true) + 14;
+        float nameX = uid.isEmpty() ? 0 : chipW + 10;
+        Block name = data.shows(Field.NAME)
+                ? prep(it.name, CW - nameX, 11.5f, true, INK, 2) : null;
+        float headH = 0;
+        if (!uid.isEmpty()) headH = 26f;
+        if (name != null) headH = Math.max(headH, Math.max(18f, name.height) + 8);
 
         ArrayList<String[]> rows = new ArrayList<>();
-        rows.add(new String[]{"Description", it.description});
-        rows.add(new String[]{"Area used in", it.area});
-        rows.add(new String[]{"Quantity", it.quantityText});
-        rows.add(new String[]{"Dimensions", it.dimensionsText});
-        rows.add(new String[]{"Weight", it.weightText});
-        rows.add(new String[]{"Storage", it.locationText});
-        rows.add(new String[]{"Condition", it.condition});
-        rows.add(new String[]{"Condition as of", it.conditionAt});
-        if (it.photoTaken != null && !it.photoTaken.isEmpty()) {
-            rows.add(new String[]{"Photo taken", it.photoTaken});
+        float labelW = large ? 110f : 78f;
+        for (Field f : data.fields) {
+            if (!f.visible) continue;
+            String v = rowValue(it, f.key);
+            if (v == null) continue;
+            String label = shorten(f.label, 8, 130f);
+            labelW = Math.max(labelW, PdfWriter.textWidth(label, 8, false) + 10);
+            rows.add(new String[]{label, v});
         }
 
-        if (it.photoLabel != null && !it.photoLabel.isEmpty()) {
-            rows.add(new String[]{"Photo", it.photoLabel});
-        }
-
-        boolean hasQr = it.qr != null && it.qr.length > 0;
+        boolean hasQr = data.shows(Field.QR) && it.qr != null && it.qr.length > 0;
         float qrSize = 66f;
         float valueW = fw - labelW - (hasQr ? qrSize + 10 : 0);
 
@@ -162,14 +182,16 @@ public final class ReportPdf {
         if (y + total > BOTTOM && y > M + 60) newPage();
 
         // heading: ID chip + item name
-        pdf.fillRect(M, y, chipW, 18, ACCENT);
-        pdf.text(uid, M + 7, y + 3.5f, 10, true, WHITE);
-        draw(name, M + chipW + 10, y + 1.5f);
+        if (!uid.isEmpty()) {
+            pdf.fillRect(M, y, chipW, 18, ACCENT);
+            pdf.text(uid, M + 7, y + 3.5f, 10, true, WHITE);
+        }
+        if (name != null) draw(name, M + nameX, y + 1.5f);
         y += headH;
 
         // photo
         float top = y;
-        drawPhoto(it.photoPath, M, top, photoW, photoH);
+        if (showPhoto) drawPhoto(it.photoPath, M, top, photoW, photoH);
 
         // fields
         float fy = large ? top + photoH + 14 : top;
@@ -177,7 +199,7 @@ public final class ReportPdf {
         if (hasQr) drawQr(it.qr, M + CW - qrSize, fieldsTop, qrSize);
         for (int i = 0; i < rows.size(); i++) {
             Block v = values.get(i);
-            pdf.text(rows.get(i)[0], fx, fy + 1, 8, false, MUTED);
+            draw(prep(rows.get(i)[0], labelW - 6, 8, false, MUTED, 1), fx, fy + 1);
             draw(v, fx + labelW, fy);
             fy += Math.max(v.height, 12f) + 4;
         }
@@ -185,11 +207,47 @@ public final class ReportPdf {
         if (hasQr) fy = Math.max(fy, fieldsTop + qrSize + 4);
         float end = large ? fy : Math.max(top + photoH, fy);
         y = end + 10;
-        if (!it.morePhotos.isEmpty()) photoGrid(it, large ? 2 : 4);
+        if (showPhoto && !it.morePhotos.isEmpty()) photoGrid(it, large ? 2 : 4);
         if (!large) {
             pdf.line(M, y, M + CW, y, RULE, 0.5f);
             y += 12;
         }
+    }
+
+    /** Text of a detail row, or null when the field has no row for this item. */
+    private static String rowValue(ExportItem it, String key) {
+        switch (key) {
+            case Field.DESCRIPTION: return it.description;
+            case Field.AREA: return it.area;
+            case Field.QUANTITY: return it.quantityText;
+            case Field.DIMENSIONS: return it.dimensionsText;
+            case Field.WEIGHT: return it.weightText;
+            case Field.STORAGE: return it.locationText;
+            case Field.CONDITION: return it.condition;
+            case Field.CONDITION_AT: return it.conditionAt;
+            case Field.PHOTO_TAKEN: return emptyToNull(it.photoTaken);
+            case Field.PHOTO_NO: return emptyToNull(it.photoLabel);
+            default: return null;
+        }
+    }
+
+    private static String emptyToNull(String s) {
+        return s == null || s.isEmpty() ? null : s;
+    }
+
+    private String continuedTitle(ExportItem it) {
+        StringBuilder sb = new StringBuilder();
+        if (data.shows(Field.UID)) sb.append(it.uid).append("  ");
+        if (data.shows(Field.NAME)) sb.append(it.name).append(' ');
+        return sb.append("(photos continued)").toString();
+    }
+
+    private static String shorten(String s, float size, float maxW) {
+        if (PdfWriter.textWidth(s, size, false) <= maxW) return s;
+        while (s.length() > 1 && PdfWriter.textWidth(s + "...", size, false) > maxW) {
+            s = s.substring(0, s.length() - 1);
+        }
+        return s + "...";
     }
 
     private void drawPhoto(String path, float x, float yTop, float w, float h) {
@@ -228,7 +286,7 @@ public final class ReportPdf {
             int col = i % columns;
             if (col == 0 && y + h + caption > BOTTOM) {
                 newPage();
-                Block t = prep(it.uid + "  " + it.name + " (photos continued)", CW, 9.5f, true, INK, 1);
+                Block t = prep(continuedTitle(it), CW, 9.5f, true, INK, 1);
                 draw(t, M, y);
                 y += t.height + 8;
             }

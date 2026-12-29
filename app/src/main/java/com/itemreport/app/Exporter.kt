@@ -16,6 +16,7 @@ import android.text.TextUtils
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.itemreport.app.export.ExportItem
+import com.itemreport.app.export.Field
 import com.itemreport.app.export.ReportData
 import com.itemreport.app.export.ReportPdf
 import com.itemreport.app.export.XlsxWriter
@@ -28,8 +29,7 @@ import java.util.Locale
 
 object Exporter {
 
-    const val PDF_COMPACT = 0
-    const val PDF_LARGE = 1
+    const val PDF = 0
     /** Excel with pictures placed inside the cells. */
     const val XLSX = 2
     /** Excel with pictures floating over the cells. */
@@ -120,25 +120,27 @@ object Exporter {
 
     /**
      * Builds the file in the cache folder and returns it. Call off the main thread.
-     * [repeat] true: an item appears once for every photo it has;
-     * false: an item appears once, with all of its photos together.
+     * With [ExportOptions.repeat] an item appears once for every photo it has;
+     * without it, once with all of its photos together.
      */
     fun export(
         context: Context,
         report: Report,
         items: List<Item>,
-        kind: Int,
-        repeat: Boolean
+        options: ExportOptions
     ): File {
+        val kind = options.kind
         val data = ReportData()
-        data.title = report.title
+        data.title = options.title.ifEmpty { report.title }
+        data.subtitle = options.subtitle
+        data.fields = options.fields
         data.prefix = report.prefix
         data.created = formatTime(report.createdAt)
         data.generated = formatTime(System.currentTimeMillis())
         data.itemCount = items.size
         for (item in items) {
             val photos = item.photos.filter { File(it.shown).isFile }
-            if (repeat && photos.size > 1) {
+            if (options.repeat && photos.size > 1) {
                 for ((index, p) in photos.withIndex()) {
                     data.items.add(entry(item, listOf(p), index, photos.size))
                 }
@@ -154,7 +156,7 @@ object Exporter {
             for (f in old) f.delete()
         }
 
-        var base = report.title.replace(Regex("[^A-Za-z0-9_-]+"), "_").trim('_')
+        var base = data.title.replace(Regex("[^A-Za-z0-9_-]+"), "_").trim('_')
         if (base.length > 40) base = base.substring(0, 40)
         if (base.isEmpty()) base = "report"
         val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
@@ -162,17 +164,40 @@ object Exporter {
         val ext = if (excel) ".xlsx" else ".pdf"
         val file = File(dir, base + "_" + stamp + ext)
 
+        val small = File(context.cacheDir, "compressed")
+        small.deleteRecursively()
         try {
+            if (options.quality != ExportOptions.QUALITY_FULL && data.shows(Field.PHOTO)) {
+                small.mkdirs()
+                val edge = if (options.quality == ExportOptions.QUALITY_COMPRESSED) 1600 else 1000
+                val quality = if (options.quality == ExportOptions.QUALITY_COMPRESSED) 75 else 60
+                var n = 0
+                val shrink = { path: String ->
+                    val out = File(small, "c" + (n++) + ".jpg")
+                    try {
+                        Photos.compress(File(path), out, edge, quality)
+                        out.absolutePath
+                    } catch (e: Exception) {
+                        path
+                    }
+                }
+                for (e in data.items) {
+                    e.photoPath = e.photoPath?.let(shrink)
+                    for (i in e.morePhotos.indices) e.morePhotos[i] = shrink(e.morePhotos[i])
+                }
+            }
             FileOutputStream(file).use { os ->
                 if (excel) {
                     XlsxWriter.write(os, data, kind == XLSX)
                 } else {
-                    ReportPdf.write(os, data, kind == PDF_LARGE, AndroidRasterizer())
+                    ReportPdf.write(os, data, options.photoSize, AndroidRasterizer())
                 }
             }
         } catch (t: Throwable) {
             file.delete()
             throw t
+        } finally {
+            small.deleteRecursively()
         }
         return file
     }

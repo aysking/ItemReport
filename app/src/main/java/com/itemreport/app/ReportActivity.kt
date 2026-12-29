@@ -1,9 +1,7 @@
 package com.itemreport.app
 
-import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
-import android.net.Uri
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.Menu
@@ -11,25 +9,18 @@ import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
-import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
-import java.io.File
-import java.io.FileInputStream
-import java.util.concurrent.Executors
 
 class ReportActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_REPORT = "report_id"
-        private const val STATE_EXPORTED = "exported"
     }
 
     private lateinit var db: Db
@@ -38,17 +29,6 @@ class ReportActivity : AppCompatActivity() {
     private var report: Report? = null
     private var items: List<Item> = emptyList()
     private val adapter = ItemAdapter()
-    private val io = Executors.newSingleThreadExecutor()
-    private var exportedPath: String? = null
-
-    private val savePdf =
-        registerForActivityResult(ActivityResultContracts.CreateDocument(Exporter.MIME_PDF)) { uri ->
-            copyExportTo(uri)
-        }
-    private val saveXlsx =
-        registerForActivityResult(ActivityResultContracts.CreateDocument(Exporter.MIME_XLSX)) { uri ->
-            copyExportTo(uri)
-        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,7 +36,6 @@ class ReportActivity : AppCompatActivity() {
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
         db = Db.get(this)
         reportId = intent.getLongExtra(EXTRA_REPORT, 0L)
-        exportedPath = savedInstanceState?.getString(STATE_EXPORTED)
 
         emptyView = findViewById(R.id.empty)
         emptyView.text = "No items yet.\nTap “Add item” to record the first one."
@@ -74,19 +53,9 @@ class ReportActivity : AppCompatActivity() {
         }
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putString(STATE_EXPORTED, exportedPath)
-    }
-
     override fun onResume() {
         super.onResume()
         reload()
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        io.shutdown()
     }
 
     private fun reload() {
@@ -118,7 +87,7 @@ class ReportActivity : AppCompatActivity() {
     override fun onOptionsItemSelected(menuItem: MenuItem): Boolean {
         when (menuItem.itemId) {
             R.id.action_export -> {
-                chooseExport()
+                openExport()
                 return true
             }
             R.id.action_edit_report -> {
@@ -158,124 +127,14 @@ class ReportActivity : AppCompatActivity() {
         }
     }
 
-    // ---------- export ----------
-
-    private fun chooseExport() {
+    private fun openExport() {
         if (items.isEmpty()) {
             Toast.makeText(this, "Add at least one item first", Toast.LENGTH_SHORT).show()
             return
         }
-        val view = LayoutInflater.from(this).inflate(R.layout.dialog_export, null)
-        val formats = view.findViewById<RadioGroup>(R.id.formatGroup)
-        val multi = view.findViewById<RadioGroup>(R.id.multiGroup)
-        val kinds = mapOf(
-            R.id.formatPdfCompact to Exporter.PDF_COMPACT,
-            R.id.formatPdfLarge to Exporter.PDF_LARGE,
-            R.id.formatXlsx to Exporter.XLSX,
-            R.id.formatXlsxFloat to Exporter.XLSX_FLOAT
-        )
-        val prefs = getSharedPreferences("prefs", Context.MODE_PRIVATE)
-        val lastKind = prefs.getInt("export_kind", Exporter.PDF_COMPACT)
-        formats.check(
-            kinds.entries.firstOrNull { it.value == lastKind }?.key ?: R.id.formatPdfCompact
-        )
-        multi.check(
-            if (prefs.getBoolean("export_repeat", true)) R.id.multiRepeat else R.id.multiGrouped
-        )
-        // The second choice only matters when some item has more than one photo.
-        view.findViewById<View>(R.id.multiSection).visibility =
-            if (items.any { it.photos.size > 1 }) View.VISIBLE else View.GONE
-
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Export report")
-            .setView(view)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Export") { _, _ ->
-                val kind = kinds[formats.checkedRadioButtonId] ?: Exporter.PDF_COMPACT
-                val repeat = multi.checkedRadioButtonId == R.id.multiRepeat
-                prefs.edit()
-                    .putInt("export_kind", kind)
-                    .putBoolean("export_repeat", repeat)
-                    .apply()
-                startExport(kind, repeat)
-            }
-            .show()
-    }
-
-    private fun startExport(kind: Int, repeat: Boolean) {
-        val r = report ?: return
-        val snapshot = items
-        val progress: AlertDialog = MaterialAlertDialogBuilder(this)
-            .setTitle("Exporting…")
-            .setMessage("Adding full-resolution photos. This can take a moment.")
-            .setCancelable(false)
-            .show()
-        io.execute {
-            var file: File? = null
-            var error: String? = null
-            try {
-                file = Exporter.export(applicationContext, r, snapshot, kind, repeat)
-            } catch (t: Throwable) {
-                error = t.message ?: t.javaClass.simpleName
-            }
-            val result = file
-            val problem = error
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
-                    progress.dismiss()
-                    if (result != null) {
-                        exportedPath = result.absolutePath
-                        showExported(result)
-                    } else {
-                        MaterialAlertDialogBuilder(this)
-                            .setTitle("Export failed")
-                            .setMessage(problem ?: "Unknown error")
-                            .setPositiveButton("OK", null)
-                            .show()
-                    }
-                }
-            }
-        }
-    }
-
-    private fun showExported(file: File) {
-        val mb = file.length() / (1024.0 * 1024.0)
-        val size = String.format(java.util.Locale.US, "%.1f MB", mb)
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Report ready")
-            .setMessage(file.name + "\n" + size)
-            .setPositiveButton("Share") { _, _ -> Exporter.share(this, file) }
-            .setNegativeButton("Save to phone") { _, _ ->
-                if (file.name.endsWith(".pdf")) savePdf.launch(file.name)
-                else saveXlsx.launch(file.name)
-            }
-            .setNeutralButton("Open") { _, _ -> Exporter.open(this, file) }
-            .show()
-    }
-
-    private fun copyExportTo(uri: Uri?) {
-        val path = exportedPath
-        if (uri == null || path == null) return
-        val source = File(path)
-        io.execute {
-            var ok = false
-            try {
-                contentResolver.openOutputStream(uri)?.use { os ->
-                    FileInputStream(source).use { input -> input.copyTo(os, 1 shl 16) }
-                    ok = true
-                }
-            } catch (e: Exception) {
-                ok = false
-            }
-            val saved = ok
-            runOnUiThread {
-                Toast.makeText(
-                    this,
-                    if (saved) "Saved" else "Could not save the file",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
+        val intent = Intent(this, ExportActivity::class.java)
+        intent.putExtra(ExportActivity.EXTRA_REPORT, reportId)
+        startActivity(intent)
     }
 
     // ---------- list ----------
